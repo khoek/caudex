@@ -12,7 +12,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
       - run: rustup update stable --no-self-update
@@ -23,4 +23,5 @@ jobs:
           test ! -e /private/var/lib/capulus-build
           binary=$(cargo test -p capulus --all-features --lib --no-run --message-format=json |
             jq -r 'select(.executable != null) | .executable')
-          sudo "$binary" --ignored --exact managed::build::tests::fresh_mac_build_unpacks_cargo_registry_and_cleans_target
+          sudo /bin/bash -c 'umask 077; exec "$@"' bash "$binary" --ignored --nocapture --exact \
+            managed::build::tests::fresh_mac_build_unpacks_cargo_registry_and_cleans_target

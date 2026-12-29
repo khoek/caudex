@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::io::{Read, Seek};
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -50,13 +50,20 @@ impl ManagedBuild {
         let install_root = job_root.join("install");
         ensure_owned_directory(&cargo_home, &account.account, 0o700)?;
         ensure_owned_directory(&install_root, &account.account, 0o700)?;
+        // macOS checks the link's own read mode during realpath. With the
+        // service umask of 077 only the creator can read the link.
+        let mut links = account.command("/bin/ln", &cargo_home, &job_root);
+        links.arg("-s");
         for cache in ["registry", "git"] {
             let shared = account.cache_home.join(cache);
             ensure_owned_directory(&shared, &account.account, 0o700)?;
-            symlink(&shared, cargo_home.join(cache)).with_context(|| {
-                format!("failed to link shared Cargo {cache} cache into build job")
-            })?;
+            links.arg(shared);
         }
+        run_with_deadline(
+            links.arg(&cargo_home),
+            Duration::from_secs(10),
+            "link the shared Cargo caches as the build account",
+        )?;
         Ok(Self {
             account,
             request,
@@ -531,39 +538,82 @@ mod tests {
     #[test]
     #[ignore = "disposable Mac only: creates the system build account and downloads a toolchain"]
     fn fresh_mac_build_unpacks_cargo_registry_and_cleans_target() -> Result<()> {
-        use crate::managed::account::prepare_state_parent;
-        use crate::managed::{JobId, ResolvedRelease};
-        prepare_state_parent()?;
-        ensure_root_directory(Path::new(super::super::layout::CAPULUS_RUNTIME), 0o711)?;
-        ensure_root_directory(Path::new(super::super::layout::LOCK_DIRECTORY), 0o700)?;
+        use crate::managed::{
+            AgentServiceOptions, JobId, ManagedProductOptions, ManagedProgramOptions,
+            ManagedRedeployOptions, ResolvedRelease, ServiceHardening, SocketOptions,
+        };
+        let product = ManagedProductOptions {
+            product: "aegis".into(),
+            package: "aegis-tool".into(),
+            version: semver::Version::new(0, 5, 6),
+            program: ManagedProgramOptions {
+                cargo_binary: "aegis".into(),
+                installed_path: Path::new(crate::managed::PROGRAM_DIRECTORY).join("aegis"),
+                command_prefix: vec!["agent".into()],
+            },
+            service: AgentServiceOptions {
+                description: "Aegis build test".into(),
+                command: vec!["serve".into()],
+                restart_delay: Duration::from_secs(60),
+                state_directory_mode: 0o755,
+                hardening: ServiceHardening::SystemNetworkController,
+            },
+            application_socket: SocketOptions {
+                path: Path::new(crate::managed::RUNTIME_DIRECTORY).join("aegis-agent.sock"),
+                mode: 0o666,
+                group: None,
+            },
+            management_socket: SocketOptions {
+                path: Path::new(crate::managed::RUNTIME_DIRECTORY).join("aegis-capulus.sock"),
+                mode: 0o600,
+                group: None,
+            },
+            redeploy: ManagedRedeployOptions::default(),
+        }
+        .validate()?;
         let build = ManagedBuild::prepare(RedeployRequest {
             job: JobId::random(),
-            product: "capulus-test".into(),
-            package: "capulus".into(),
+            product: product.name().into(),
+            package: product.package().into(),
             release: ResolvedRelease {
-                version: semver::Version::new(0, 6, 15),
+                version: product.version().clone(),
                 registry: CargoRegistry::CratesIo,
             },
         })?;
+        let root_link = build.job_root.join("root-link");
+        std::os::unix::fs::symlink(&build.account.cache_home, &root_link)?;
+        for path in [
+            root_link,
+            build.cargo_home.join("registry"),
+            build.cargo_home.join("git"),
+        ] {
+            let meta = fs::symlink_metadata(&path)?;
+            let output = crate::process::CaptureOptions::default().validate()?.run(
+                build.build_account_command("/usr/bin/readlink").arg(&path),
+                None,
+            )?;
+            eprintln!(
+                "{} uid={} mode={:o} readlink={} {}",
+                path.display(),
+                meta.uid(),
+                meta.mode() & 0o777,
+                output.status,
+                output.stderr.trim()
+            );
+            assert!(meta.is_symlink());
+            assert_eq!(meta.mode() & 0o777, 0o700);
+            if path.starts_with(&build.cargo_home) {
+                assert_eq!(meta.uid(), build.account.account.uid);
+                assert!(output.status.success());
+            } else {
+                assert_eq!(meta.uid(), 0);
+                assert!(!output.status.success());
+            }
+        }
         build.ensure_toolchain()?;
-        build.write_registry_configuration()?;
-        run_with_deadline(
-            build
-                .build_account_command(build.account.cargo())
-                .args(["info", "capulus@0.6.15"]),
-            Duration::from_secs(120),
-            "unpack a published crate",
-        )?;
-        let artifact = build.account.target_home.join("test-artifact");
-        build
-            .account
-            .account
-            .write_file(&artifact, b"test", 0o600)?;
-        clear_build_output(
-            build.build_account_command("/usr/bin/find"),
-            &build.account.target_home,
-        )?;
-        assert!(!artifact.try_exists()?);
+        let artifacts = build.compile(&product)?;
+        assert!(artifacts.binary_directory.join("aegis").is_file());
+        assert!(fs::read_dir(&build.account.target_home)?.next().is_none());
         assert_eq!(
             fs::metadata(&build.account.account.home)?.mode() & 0o7777,
             0o711
