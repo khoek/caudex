@@ -104,7 +104,7 @@ impl UnixAccount {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn command(&self, program: impl AsRef<OsStr>) -> Command {
+    pub(super) fn command(&self, program: impl AsRef<OsStr>, working_directory: &Path) -> Command {
         let mut command = Command::new("/usr/bin/setpriv");
         command
             .env_clear()
@@ -121,13 +121,13 @@ impl UnixAccount {
                 "--".to_string(),
             ])
             .arg(program)
-            .current_dir(&self.home)
+            .current_dir(working_directory)
             .stdin(Stdio::null());
         command
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn command(&self, program: impl AsRef<OsStr>) -> Command {
+    pub(super) fn command(&self, program: impl AsRef<OsStr>, working_directory: &Path) -> Command {
         use std::os::unix::process::CommandExt;
         let mut command = Command::new(program);
         command
@@ -138,7 +138,7 @@ impl UnixAccount {
             .env("SHELL", &self.shell)
             .env("PATH", SYSTEM_PATH)
             .env("LANG", "en_US.UTF-8")
-            .current_dir(&self.home)
+            .current_dir(working_directory)
             .stdin(Stdio::null());
         let (uid, gid) = (self.uid, self.gid);
         // SAFETY: only async-signal-safe credential syscalls run between fork and exec.
@@ -470,11 +470,16 @@ impl BuildAccount {
         self.cargo_tools_home.join("bin/rustup")
     }
 
-    pub(super) fn command(&self, program: impl AsRef<OsStr>, cargo_home: &Path) -> Command {
+    pub(super) fn command(
+        &self,
+        program: impl AsRef<OsStr>,
+        cargo_home: &Path,
+        job_root: &Path,
+    ) -> Command {
         let mut path = self.cargo_tools_home.join("bin").into_os_string();
         path.push(":");
         path.push(SYSTEM_PATH);
-        let mut command = self.account.command(program);
+        let mut command = self.account.command(program, job_root);
         command
             .env("CARGO_HOME", cargo_home)
             .env("RUSTUP_HOME", &self.rustup_home)
@@ -659,21 +664,29 @@ fn unused_directory_id(records: &str, key: &str) -> Result<u32> {
         "cannot list Directory Services IDs: {}",
         output.stderr.trim()
     );
-    let ids = output
-        .stdout
-        .lines()
-        .map(|line| {
-            line.split_whitespace()
-                .last()
-                .ok_or_else(|| anyhow!("empty Directory Services record"))?
-                .parse::<u32>()
-                .context("invalid Directory Services ID")
-        })
-        .collect::<Result<std::collections::BTreeSet<_>>>()?;
-    (300..500)
-        .rev()
-        .find(|id| !ids.contains(id))
-        .ok_or_else(|| anyhow!("no unused system account ID"))
+    available_system_id(&output.stdout)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn available_system_id(records: &str) -> Result<u32> {
+    let mut used = [false; 200];
+    for line in records.lines() {
+        let (name, value) = line
+            .trim_end()
+            .rsplit_once(char::is_whitespace)
+            .filter(|(name, _)| !name.trim().is_empty())
+            .context("invalid Directory Services record")?;
+        let id = value
+            .parse::<i64>()
+            .with_context(|| format!("invalid Directory Services ID for {}", name.trim()))?;
+        if (300..500).contains(&id) {
+            used[id as usize - 300] = true;
+        }
+    }
+    used.iter()
+        .rposition(|taken| !taken)
+        .map(|offset| offset as u32 + 300)
+        .context("no unused system account ID")
 }
 
 #[cfg(target_os = "macos")]
@@ -1107,6 +1120,53 @@ fn validate_absolute_normal_path(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_directory_services_records_are_readable() {
+        for (records, key) in [("/Groups", "PrimaryGroupID"), ("/Users", "UniqueID")] {
+            assert!((300..500).contains(&unused_directory_id(records, key).unwrap()));
+        }
+    }
+
+    #[test]
+    fn directory_services_only_reserves_ids_in_the_system_pool() {
+        let records = "nobody   -2\nnogroup -1\nroot 0\nuser 501\nSystem User  499 \nother\t497\n";
+        assert_eq!(available_system_id(records).unwrap(), 498);
+        assert!(available_system_id("broken 49x").is_err());
+        assert!(available_system_id("499").is_err());
+        let mut records = (301..500)
+            .map(|id| format!("user{id} {id}\n"))
+            .collect::<String>();
+        assert_eq!(available_system_id(&records).unwrap(), 300);
+        records.push_str("last 300");
+        assert!(available_system_id(&records).is_err());
+    }
+
+    #[test]
+    fn build_commands_work_in_the_private_job_without_changing_home() {
+        let temporary = tempfile::tempdir().unwrap();
+        let build = test_build(temporary.path().join("capulus-build"));
+        build.ensure_layout().unwrap();
+        let job = build.jobs_home.join("example");
+        create_test_directory(&job, 0o700);
+        for (program, cargo_home) in [
+            (build.cargo(), job.join("cargo")),
+            (build.rustup(), build.cargo_tools_home.clone()),
+            (PathBuf::from("/usr/bin/find"), job.join("cargo")),
+        ] {
+            let command = build.command(program, &cargo_home, &job);
+            assert_eq!(command.get_current_dir(), Some(job.as_path()));
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(key, value)| key == "HOME"
+                        && value == Some(build.account.home.as_os_str()))
+            );
+        }
+        assert_mode(&build.home, 0o711);
+        assert_mode(&build.jobs_home, 0o711);
+    }
+
     #[test]
     fn current_account_round_trips_through_nss() {
         let uid = rustix::process::getuid().as_raw();
@@ -1132,7 +1192,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn account_command_uses_one_exact_setpriv_boundary() {
         let account = UnixAccount::by_uid(rustix::process::getuid().as_raw()).unwrap();
-        let command = account.command("/bin/true");
+        let command = account.command("/bin/true", &account.home);
         let arguments = command
             .get_args()
             .map(|argument| argument.to_string_lossy().into_owned())

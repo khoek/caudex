@@ -431,6 +431,13 @@ struct JobStore {
     runtime_directory: PathBuf,
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn log_path(product: &str, job: JobId) -> PathBuf {
+    Path::new(STATE_ROOT)
+        .join(product)
+        .join(format!("{job}.log"))
+}
+
 impl JobStore {
     fn new(product: &str) -> Result<Self> {
         if !rustix::process::geteuid().is_root() {
@@ -560,8 +567,11 @@ impl JobStore {
             None,
         )
         .context("failed to persist private redeploy diagnostic")?;
-        stored.status.detail =
-            "managed redeploy failed; inspect the transient unit journal".to_string();
+        #[cfg(target_os = "macos")]
+        let log = log_path(&self.product, job).display().to_string();
+        #[cfg(target_os = "linux")]
+        let log = format!("the journal for {}", stored.status.unit);
+        stored.status.detail = format!("managed redeploy failed; inspect {log}");
         stored.status.system_committed = system_committed;
         stored.status.rollback_succeeded = rollback_succeeded;
         write_json(&self.status_path(job), &stored, 0o600)?;
@@ -749,23 +759,11 @@ fn bounded_detail(mut detail: String) -> String {
 }
 
 #[cfg(test)]
+mod supertests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn phase_transitions_are_forward_only() {
-        assert!(validate_transition(&JobPhase::Queued, &JobPhase::Building).is_ok());
-        assert!(validate_transition(&JobPhase::Building, &JobPhase::Failed).is_ok());
-        assert!(validate_transition(&JobPhase::Building, &JobPhase::Preparing).is_err());
-        assert!(validate_transition(&JobPhase::Complete, &JobPhase::Failed).is_err());
-    }
-
-    #[test]
-    fn public_job_detail_is_bounded() {
-        let detail = bounded_detail("x".repeat(3000));
-        assert_eq!(detail.chars().count(), 2048);
-        assert!(detail.ends_with('…'));
-    }
 
     #[test]
     fn coordinator_startup_cleans_terminal_state_without_cleaning_a_live_job() {

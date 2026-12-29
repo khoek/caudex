@@ -296,7 +296,7 @@ impl ManagedBuild {
     }
 
     fn account_command(&self, program: impl AsRef<std::ffi::OsStr>, cargo_home: &Path) -> Command {
-        let mut command = self.account.command(program, cargo_home);
+        let mut command = self.account.command(program, cargo_home, &self.job_root);
         command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
         command
     }

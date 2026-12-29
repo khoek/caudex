@@ -1,19 +1,13 @@
-use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use rustix::process::{Pid, Signal, kill_process_group};
 use semver::Version;
 
-use crate::Cancellation;
+use crate::{Cancellation, process::CaptureOptions};
 
 use super::validation::is_valid_identifier;
-
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
-const TERMINATION_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug)]
 pub struct UserProgramUpdateOptions {
@@ -93,21 +87,22 @@ pub struct UserProgramUpdate {
 
 impl UserProgramUpdate {
     pub fn is_current(&self) -> bool {
-        let output = Command::new("/usr/bin/timeout")
-            .args(["--signal=TERM", "--kill-after=2s", "10s"])
-            .arg(self.cargo_root.join("bin").join(&self.cargo_binary))
-            .arg("--version")
-            .stdin(Stdio::null())
-            .output();
-        let Ok(output) = output else {
-            return false;
-        };
-        let expected = self.version.to_string();
-        output.status.success()
-            && output.stdout.len() <= 4096
-            && output.stderr.len() <= 4096
-            && String::from_utf8(output.stdout)
-                .is_ok_and(|stdout| stdout.split_whitespace().last() == Some(expected.as_str()))
+        let output = CaptureOptions {
+            timeout: Duration::from_secs(10),
+            max_output_bytes: 4096,
+            ..Default::default()
+        }
+        .validate()
+        .expect("valid version probe bounds")
+        .run(
+            Command::new(self.cargo_root.join("bin").join(&self.cargo_binary)).arg("--version"),
+            None,
+        );
+        output.is_ok_and(|output| {
+            output.status.success()
+                && output.stdout.split_whitespace().last()
+                    == Some(self.version.to_string().as_str())
+        })
     }
 
     pub fn install(&self, cancellation: Cancellation) -> Result<()> {
@@ -134,43 +129,27 @@ impl UserProgramUpdate {
     }
 
     fn install_in(&self, target: &Path, cancellation: Cancellation) -> Result<()> {
-        let mut command = self.command(target);
-        command.process_group(0);
-        let mut child = command.spawn().with_context(|| {
-            format!("failed to start Cargo while updating {}", self.cargo_binary)
-        })?;
-        let started = Instant::now();
-        loop {
-            if let Some(status) = child.try_wait().with_context(|| {
-                format!("failed to wait for the {} Cargo update", self.cargo_binary)
-            })? {
-                if status.success() {
-                    return Ok(());
-                }
-                bail!(
-                    "Cargo failed to install {} v{}: {status}",
-                    self.cargo_binary,
-                    self.version
-                );
-            }
-            if let Err(cancelled) = cancellation.check() {
-                terminate(&mut child)?;
-                return Err(cancelled.into());
-            }
-            if started.elapsed() >= self.timeout {
-                terminate(&mut child)?;
-                bail!(
-                    "timed out after {} seconds updating {}",
-                    self.timeout.as_secs(),
-                    self.cargo_binary
-                );
-            }
-            thread::sleep(POLL_INTERVAL);
+        let output = CaptureOptions {
+            timeout: self.timeout,
+            cancellation,
+            ..Default::default()
         }
+        .validate()?
+        .run_streaming(&mut self.command(target), None)
+        .with_context(|| format!("failed to run Cargo while updating {}", self.cargo_binary))?;
+        anyhow::ensure!(
+            output.status.success(),
+            "Cargo failed to install {} v{}: {}",
+            self.cargo_binary,
+            self.version,
+            output.status
+        );
+        Ok(())
     }
 
     fn command(&self, target: &Path) -> Command {
-        let mut command = Command::new(self.cargo_root.join("bin/cargo"));
+        // The invoking user may have installed Cargo separately, e.g. through Homebrew.
+        let mut command = Command::new("cargo");
         command
             .args(["install", "--locked", "--force", "--version"])
             .arg(self.version.to_string())
@@ -184,10 +163,6 @@ impl UserProgramUpdate {
         if let Some(registry) = &self.registry {
             command.args(["--registry", registry]);
         }
-        command
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
         command
     }
 }
@@ -203,21 +178,6 @@ pub fn current_user_cargo_root() -> Result<PathBuf> {
     Ok(home.join(".cargo"))
 }
 
-fn terminate(child: &mut std::process::Child) -> Result<()> {
-    if let Some(pid) = Pid::from_raw(child.id() as i32) {
-        let _ = kill_process_group(pid, Signal::TERM);
-        let deadline = Instant::now() + TERMINATION_GRACE;
-        while child.try_wait()?.is_none() && Instant::now() < deadline {
-            thread::sleep(POLL_INTERVAL);
-        }
-        if child.try_wait()?.is_none() {
-            let _ = kill_process_group(pid, Signal::KILL);
-        }
-    }
-    child.wait()?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -227,26 +187,55 @@ mod tests {
 
     #[test]
     fn user_build_output_is_removed_after_success_and_failure() {
+        const FIXTURE: &str = "CAPULUS_TEST_INSTALL_ROOT";
+        if let Some(root) = std::env::var_os(FIXTURE) {
+            let update = UserProgramUpdateOptions {
+                package: "aegis-tool".into(),
+                cargo_binary: "aegis".into(),
+                version: "1.2.3".into(),
+                cargo_root: root.into(),
+                ..UserProgramUpdateOptions::default()
+            }
+            .validate()
+            .unwrap();
+            assert_eq!(
+                update.install(Cancellation::passive()).is_ok(),
+                std::env::var("CAPULUS_TEST_INSTALL_STATUS").unwrap() == "0"
+            );
+            return;
+        }
         for status in [0, 7] {
             let directory = tempfile::tempdir().unwrap();
-            let bin = directory.path().join("bin");
+            let bin = directory.path().join("toolchain");
             fs::create_dir(&bin).unwrap();
             let cargo = bin.join("cargo");
             fs::write(&cargo, format!(
                 "#!/bin/sh\nmkdir -p \"$CARGO_TARGET_DIR/release\"\nprintf artifact > \"$CARGO_TARGET_DIR/release/output\"\nprintf '%s' \"$CARGO_TARGET_DIR\" > \"$(dirname \"$0\")/used-target\"\nexit {status}\n"
             )).unwrap();
             fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
-            let update = UserProgramUpdateOptions {
-                package: "aegis-tool".into(),
-                cargo_binary: "aegis".into(),
-                version: "1.2.3".into(),
-                cargo_root: directory.path().to_path_buf(),
-                ..UserProgramUpdateOptions::default()
-            }
-            .validate()
+            let paths = std::env::join_paths(
+                std::iter::once(bin.clone())
+                    .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+            )
             .unwrap();
-            let result = update.install(Cancellation::passive());
-            assert_eq!(result.is_ok(), status == 0);
+            let output = CaptureOptions::default()
+                .validate()
+                .unwrap()
+                .run(
+                    Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", std::thread::current().name().unwrap()])
+                        .env("PATH", paths)
+                        .env(FIXTURE, directory.path())
+                        .env("CAPULUS_TEST_INSTALL_STATUS", status.to_string()),
+                    None,
+                )
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{} {}",
+                output.stdout,
+                output.stderr
+            );
             let target = fs::read_to_string(bin.join("used-target")).unwrap();
             assert!(!Path::new(&target).exists());
             assert!(cargo.exists());
@@ -266,7 +255,7 @@ mod tests {
         .validate()
         .unwrap();
         let command = update.command(Path::new("/home/example/.cargo/capulus-build-example"));
-        assert_eq!(command.get_program(), "/home/example/.cargo/bin/cargo");
+        assert_eq!(command.get_program(), "cargo");
         let arguments = command
             .get_args()
             .map(|argument| argument.to_string_lossy().into_owned())

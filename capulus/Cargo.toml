@@ -1,6 +1,6 @@
 [package]
 name = "capulus"
-version = "0.6.15"
+version = "0.6.16"
 edition.workspace = true
 license.workspace = true
 description = "Shared support for Rust command-line tools."
@@ -52,5 +52,6 @@ systemd-zbus = { version = "5", default-features = false, optional = true }
 zbus = { version = "5", default-features = false, features = ["tokio"], optional = true }
 
 [dev-dependencies]
+schematic-supertest = "0.1"
 indicatif = { version = "0.18", features = ["in_memory"] }
 vt100 = "0.16"

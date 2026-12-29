@@ -20,24 +20,11 @@ fn is_safe_atom_byte(byte: u8) -> bool {
 }
 
 #[cfg(test)]
+mod supertests;
+
+#[cfg(test)]
 mod tests {
-    use super::{bash_command, shell_quote};
-
-    #[test]
-    fn shell_quote_quotes_empty_string() {
-        assert_eq!("''", shell_quote(""));
-    }
-
-    #[test]
-    fn shell_quote_leaves_safe_atoms_unquoted() {
-        assert_eq!("/tmp/demo-path", shell_quote("/tmp/demo-path"));
-        assert_eq!("https://example.com", shell_quote("https://example.com"));
-    }
-
-    #[test]
-    fn shell_quote_escapes_apostrophes() {
-        assert_eq!("'abc'\"'\"'def'", shell_quote("abc'def"));
-    }
+    use super::bash_command;
 
     #[test]
     fn bash_command_wraps_shell_body() {

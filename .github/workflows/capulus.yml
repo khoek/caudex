@@ -1,0 +1,19 @@
+name: Capulus
+on:
+  push:
+    paths: ['capulus/**', 'Cargo.toml', '.github/workflows/capulus.yml']
+  pull_request:
+    paths: ['capulus/**', 'Cargo.toml', '.github/workflows/capulus.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup update stable --no-self-update
+      - run: cargo test -p capulus --all-features

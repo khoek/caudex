@@ -262,25 +262,11 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 }
 
 #[cfg(test)]
+mod supertests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn request_round_trips_through_cbor() {
-        let envelope = RequestEnvelope {
-            request_id: RequestId([0xDE; 16]),
-            minimum_protocol_major: PROTOCOL_MAJOR,
-            maximum_protocol_major: PROTOCOL_MAJOR,
-            request: ManagementRequest::Redeploy {
-                target: VersionTarget::Exact("1.2.3".to_string()),
-            },
-        };
-        let encoded = encode(&envelope).unwrap();
-        let decoded: RequestEnvelope = decode(&encoded).unwrap();
-
-        assert_eq!(decoded.request_id, envelope.request_id);
-        assert_eq!(decoded.request, envelope.request);
-    }
 
     #[test]
     fn protocol_v2_ignores_additive_envelope_and_method_fields() {
@@ -319,14 +305,6 @@ mod tests {
 
         let decoded: RequestEnvelope = decode(&encoded).unwrap();
         assert_eq!(decoded.request, envelope.request);
-    }
-
-    #[test]
-    fn job_ids_are_fixed_lowercase_hex() {
-        let id = JobId::parse("deadbeefdeadbeefdeadbeefdeadbeef").unwrap();
-        assert_eq!(id.to_string(), "deadbeefdeadbeefdeadbeefdeadbeef");
-        assert!(JobId::parse("DEADBEEFDEADBEEFDEADBEEFDEADBEEF").is_err());
-        assert!(JobId::parse("deadbeef").is_err());
     }
 
     #[test]

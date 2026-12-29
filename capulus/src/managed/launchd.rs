@@ -33,10 +33,7 @@ impl ServiceManager {
             .chain(product.program().command_prefix().iter().cloned())
             .chain(["redeploy-worker".into(), "--job".into(), job.to_string()])
             .collect::<Vec<_>>();
-        let log = Path::new(super::layout::STATE_DIRECTORY)
-            .join("jobs")
-            .join(product.name())
-            .join(format!("{job}.log"));
+        let log = super::job::log_path(product.name(), job);
         let contents = format!(
             "{}<key>RunAtLoad</key><true/><key>KeepAlive</key><false/><key>ProcessType</key><string>Background</string>\
              <key>AbandonProcessGroup</key><false/><key>ExitTimeOut</key><integer>30</integer>\
