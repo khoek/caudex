@@ -311,7 +311,7 @@ fn clear_build_output(mut command: Command, target: &Path) -> Result<()> {
         "-maxdepth",
         "1",
         "-exec",
-        "/usr/bin/rm",
+        "/bin/rm",
         "-rf",
         "--",
         "{}",
