@@ -167,12 +167,52 @@ impl RedeployCoordinator {
         }
     }
 
+    /// Start a normal, journaled crates.io redeploy with a separately staged copy of
+    /// this executable when the installed worker itself cannot complete an upgrade.
+    /// The caller must keep the trusted copy available until the job has started.
+    pub async fn schedule_recovery(&self) -> Result<RedeployOutcome> {
+        super::account::require_root()?;
+        let installed = self.product.program().trusted_installed_path()?;
+        let executable = std::env::current_exe()?;
+        let worker = super::ManagedProgram::trusted_executable(&executable)?;
+        anyhow::ensure!(
+            worker != installed,
+            "recovery requires a separately staged worker"
+        );
+        self.schedule_with_worker(
+            RedeployAuthorization { root: true },
+            ResolvedRelease {
+                version: self.product.version().clone(),
+                registry: super::CargoRegistry::CratesIo,
+            },
+            worker,
+        )
+        .await
+    }
+
     pub(super) async fn schedule(
         &self,
         authorization: RedeployAuthorization,
         release: ResolvedRelease,
     ) -> Result<RedeployOutcome> {
+        self.schedule_with_worker(
+            authorization,
+            release,
+            self.product.program().installed_path(),
+        )
+        .await
+    }
+
+    async fn schedule_with_worker(
+        &self,
+        authorization: RedeployAuthorization,
+        release: ResolvedRelease,
+        worker: &Path,
+    ) -> Result<RedeployOutcome> {
         release.validate()?;
+        let worker = worker
+            .to_str()
+            .context("redeploy worker path is not UTF-8")?;
         if !authorization.root && release.version < *self.product.version() {
             bail!("non-root callers cannot downgrade a managed system installation");
         }
@@ -208,7 +248,11 @@ impl RedeployCoordinator {
         request.validate(&self.product)?;
         self.store.write_request(&request)?;
         self.store.initialize(&request, unit.clone())?;
-        if let Err(error) = self.services.start_redeploy(&self.product, job).await {
+        if let Err(error) = self
+            .services
+            .start_redeploy(&self.product, job, worker)
+            .await
+        {
             self.store.fail(
                 job,
                 format!("failed to start transient unit: {error}"),

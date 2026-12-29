@@ -158,8 +158,13 @@ impl ManagedProgram {
     }
 
     pub fn trusted_installed_path(&self) -> Result<&Path> {
-        for path in self
-            .installed_path
+        Self::trusted_executable(&self.installed_path)
+    }
+
+    pub(super) fn trusted_executable(executable: &Path) -> Result<&Path> {
+        validate_absolute_path(executable)?;
+        anyhow::ensure!(executable.file_name().is_some(), "missing executable name");
+        for path in executable
             .parent()
             .expect("validated program parent")
             .ancestors()
@@ -180,10 +185,10 @@ impl ManagedProgram {
                 );
             }
         }
-        let metadata = fs::symlink_metadata(&self.installed_path).with_context(|| {
+        let metadata = fs::symlink_metadata(executable).with_context(|| {
             format!(
                 "managed program is not installed at {}",
-                self.installed_path.display()
+                executable.display()
             )
         })?;
         if !metadata.file_type().is_file()
@@ -193,10 +198,10 @@ impl ManagedProgram {
         {
             bail!(
                 "managed program must be a root-owned, mode-0755 regular file: {}",
-                self.installed_path.display()
+                executable.display()
             );
         }
-        Ok(&self.installed_path)
+        Ok(executable)
     }
 }
 
@@ -972,6 +977,17 @@ fn render_path_list(name: &str, paths: &[PathBuf]) -> String {
 
 fn system_unit_path(unit: &str) -> PathBuf {
     Path::new(super::layout::UNIT_DIRECTORY).join(unit)
+}
+
+#[test]
+fn untrusted_recovery_executables_are_rejected() {
+    let directory = tempfile::tempdir().unwrap();
+    let worker = directory.path().join("worker");
+    fs::write(&worker, b"test").unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(ManagedProgram::trusted_executable(&worker).is_err());
+    assert!(ManagedProgram::trusted_executable(Path::new("/")).is_err());
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -17,3 +17,10 @@ jobs:
       - uses: actions/checkout@v6
       - run: rustup update stable --no-self-update
       - run: cargo test -p capulus --all-features
+      - name: Test build-account creation, registry unpack and cleanup on a fresh Mac
+        if: runner.os == 'macOS'
+        run: |
+          test ! -e /private/var/lib/capulus-build
+          binary=$(cargo test -p capulus --all-features --lib --no-run --message-format=json |
+            jq -r 'select(.executable != null) | .executable')
+          sudo "$binary" --ignored --exact managed::build::tests::fresh_mac_build_unpacks_cargo_registry_and_cleans_target

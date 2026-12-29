@@ -19,6 +19,7 @@ impl ServiceManager {
         &self,
         product: &ManagedProduct,
         job: JobId,
+        worker: &str,
     ) -> Result<String, ServiceError> {
         let connection = zbus::Connection::system().await.map_err(connect_error)?;
         let manager = ManagerProxy::new(&connection)
@@ -26,12 +27,7 @@ impl ServiceManager {
             .map_err(connect_error)?;
         let unit = Self::redeploy_unit_name(product, job);
         let description = format!("{} managed redeploy {job}", product.name());
-        let executable = product
-            .program()
-            .installed_path()
-            .to_str()
-            .expect("validated managed program path is UTF-8")
-            .to_string();
+        let executable = worker.to_string();
         let arguments = std::iter::once(executable.clone())
             .chain(product.program().command_prefix().iter().cloned())
             .chain([

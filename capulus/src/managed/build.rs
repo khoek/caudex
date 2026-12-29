@@ -527,6 +527,50 @@ mod tests {
     use super::*;
     use crate::managed::CargoRegistry;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "disposable Mac only: creates the system build account and downloads a toolchain"]
+    fn fresh_mac_build_unpacks_cargo_registry_and_cleans_target() -> Result<()> {
+        use crate::managed::account::prepare_state_parent;
+        use crate::managed::{JobId, ResolvedRelease};
+        prepare_state_parent()?;
+        ensure_root_directory(Path::new(super::super::layout::CAPULUS_RUNTIME), 0o711)?;
+        ensure_root_directory(Path::new(super::super::layout::LOCK_DIRECTORY), 0o700)?;
+        let build = ManagedBuild::prepare(RedeployRequest {
+            job: JobId::random(),
+            product: "capulus-test".into(),
+            package: "capulus".into(),
+            release: ResolvedRelease {
+                version: semver::Version::new(0, 6, 15),
+                registry: CargoRegistry::CratesIo,
+            },
+        })?;
+        build.ensure_toolchain()?;
+        build.write_registry_configuration()?;
+        run_with_deadline(
+            build
+                .build_account_command(build.account.cargo())
+                .args(["info", "capulus@0.6.15"]),
+            Duration::from_secs(120),
+            "unpack a published crate",
+        )?;
+        let artifact = build.account.target_home.join("test-artifact");
+        build
+            .account
+            .account
+            .write_file(&artifact, b"test", 0o600)?;
+        clear_build_output(
+            build.build_account_command("/usr/bin/find"),
+            &build.account.target_home,
+        )?;
+        assert!(!artifact.try_exists()?);
+        assert_eq!(
+            fs::metadata(&build.account.account.home)?.mode() & 0o7777,
+            0o711
+        );
+        Ok(())
+    }
+
     #[test]
     fn rustup_target_is_explicit_for_supported_native_architectures() {
         if matches!(std::env::consts::ARCH, "x86_64" | "aarch64") {

@@ -24,12 +24,13 @@ impl ServiceManager {
         &self,
         product: &ManagedProduct,
         job: JobId,
+        worker: &str,
     ) -> Result<String, ServiceError> {
         let unit = Self::redeploy_unit_name(product, job);
         let directory = Path::new(super::layout::JOB_RUNTIME).join(product.name());
         ensure_root_directory(&directory, 0o700)?;
         let path = directory.join(&unit);
-        let arguments = std::iter::once(product.program().installed_path().display().to_string())
+        let arguments = std::iter::once(worker.to_string())
             .chain(product.program().command_prefix().iter().cloned())
             .chain(["redeploy-worker".into(), "--job".into(), job.to_string()])
             .collect::<Vec<_>>();
